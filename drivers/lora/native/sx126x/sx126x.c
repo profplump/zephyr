@@ -6,6 +6,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/lora.h>
+#include <zephyr/drivers/lora/sx126x.h>
 #include <zephyr/pm/device.h>
 #include <zephyr/sys/byteorder.h>
 
@@ -1114,6 +1115,15 @@ static void sx126x_irq_work_handler(struct k_work *work)
 		return;
 	}
 
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	uint32_t delta_cycles = k_cycle_get_32() - data->hal.dio1_raw_cycles;
+	uint64_t delta_ns = k_cyc_to_ns_floor64(delta_cycles);
+	uint64_t now_ns = k_ticks_to_ns_floor64(k_uptime_ticks());
+
+	data->irq_ts.event_uptime_ns = now_ns - delta_ns;
+	data->irq_ts.irq_status = irq_status;
+#endif
+
 	LOG_DBG("IRQ status: 0x%04x", irq_status);
 
 	/* Clear handled IRQs */
@@ -1139,6 +1149,34 @@ static void sx126x_irq_work_handler(struct k_work *work)
 	if (atomic_get(&data->state) != SX126X_REST_STATE) {
 		sx126x_hal_dio1_irq_enable(dev);
 	}
+}
+
+bool sx126x_irq_timestamp_get(const struct device *dev, uint16_t irq_bit, uint64_t *ns_out)
+{
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	struct sx126x_data *data = dev->data;
+	unsigned int key;
+	uint64_t event_uptime_ns;
+	uint16_t irq_status;
+
+	key = irq_lock();
+	event_uptime_ns = data->irq_ts.event_uptime_ns;
+	irq_status = data->irq_ts.irq_status;
+	irq_unlock(key);
+
+	if (!(irq_status & irq_bit)) {
+		return false;
+	}
+
+	*ns_out = event_uptime_ns;
+
+	return true;
+#else
+	ARG_UNUSED(dev);
+	ARG_UNUSED(irq_bit);
+	ARG_UNUSED(ns_out);
+	return false;
+#endif
 }
 
 static int sx126x_set_configured_packet_params(const struct device *dev, uint8_t payload_len)

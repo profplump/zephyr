@@ -114,6 +114,13 @@ struct sx126x_data {
 	/* Deferred work for interrupt handling */
 	struct k_work irq_work;
 	const struct device *dev;
+
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	struct {
+		uint64_t event_uptime_ns;
+		uint16_t irq_status;
+	} irq_ts;
+#endif
 };
 
 int sx126x_set_packet_type(const struct device *dev, uint8_t type);

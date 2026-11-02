@@ -42,6 +42,9 @@ struct sx126x_hal_data {
 	struct gpio_callback dio1_cb;
 	void (*dio1_callback)(const struct device *dev);
 	const struct device *dev;
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	uint32_t dio1_raw_cycles;
+#endif
 };
 
 int sx126x_hal_init(const struct device *dev);

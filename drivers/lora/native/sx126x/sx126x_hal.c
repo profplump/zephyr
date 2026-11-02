@@ -76,6 +76,10 @@ static void dio1_isr(const struct device *gpio, struct gpio_callback *cb,
 {
 	struct sx126x_hal_data *data = CONTAINER_OF(cb, struct sx126x_hal_data, dio1_cb);
 
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	data->dio1_raw_cycles = k_cycle_get_32();
+#endif
+
 	if (data->dio1_callback != NULL) {
 		data->dio1_callback(data->dev);
 	}
