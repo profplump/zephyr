@@ -22,10 +22,19 @@ LOG_MODULE_REGISTER(sx126x, CONFIG_LORA_LOG_LEVEL);
 
 #define SX126X_SF56_MIN_PREAMBLE_LEN	12
 
+/* Only useful alongside the timestamp peek below - with it disabled, these
+ * fire mid-packet for no consumer and just add DIO1/SPI traffic.
+ */
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+#define SX126X_IRQ_MASK_EARLY_DETECT (SX126X_IRQ_PREAMBLE_DETECTED | SX126X_IRQ_HEADER_VALID)
+#else
+#define SX126X_IRQ_MASK_EARLY_DETECT 0
+#endif
+
 /* IRQ sources the driver's own TX/RX/CAD/timeout handling needs on DIO1. */
 #define SX126X_IRQ_MASK_REQUIRED \
 	(SX126X_IRQ_TX_DONE | SX126X_IRQ_RX_DONE | SX126X_IRQ_RX_TX_TIMEOUT | SX126X_IRQ_CRC_ERR | \
-	 SX126X_IRQ_CAD_DONE | SX126X_IRQ_CAD_ACTIVITY_DETECTED)
+	 SX126X_IRQ_CAD_DONE | SX126X_IRQ_CAD_ACTIVITY_DETECTED | SX126X_IRQ_MASK_EARLY_DETECT)
 
 #ifdef CONFIG_LORA_GFSK
 #define SX126X_IS_GFSK(data) ((data)->gfsk)
@@ -1126,6 +1135,12 @@ static void sx126x_irq_work_handler(struct k_work *work)
 
 	LOG_DBG("IRQ status: 0x%04x", irq_status);
 
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	if ((irq_status & SX126X_IRQ_PREAMBLE_DETECTED) && data->preamble_cb != NULL) {
+		data->preamble_cb(dev, data->preamble_cb_user_data);
+	}
+#endif
+
 	/* Clear handled IRQs */
 	sx126x_clear_irq_status(dev, irq_status);
 
@@ -1176,6 +1191,23 @@ bool sx126x_irq_timestamp_get(const struct device *dev, uint16_t irq_bit, uint64
 	ARG_UNUSED(irq_bit);
 	ARG_UNUSED(ns_out);
 	return false;
+#endif
+}
+
+void sx126x_set_preamble_cb(const struct device *dev, sx126x_preamble_cb cb, void *user_data)
+{
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	struct sx126x_data *data = dev->data;
+	unsigned int key;
+
+	key = irq_lock();
+	data->preamble_cb = cb;
+	data->preamble_cb_user_data = user_data;
+	irq_unlock(key);
+#else
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(user_data);
 #endif
 }
 

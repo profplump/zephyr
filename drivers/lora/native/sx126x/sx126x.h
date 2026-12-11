@@ -8,6 +8,7 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/lora.h>
+#include <zephyr/drivers/lora/sx126x.h>
 #include <zephyr/sys/atomic.h>
 
 #include "sx126x_hal.h"
@@ -120,6 +121,10 @@ struct sx126x_data {
 		uint64_t event_uptime_ns;
 		uint16_t irq_status;
 	} irq_ts;
+
+	/* Pushed notification on PREAMBLE_DETECTED - see sx126x_set_preamble_cb() */
+	sx126x_preamble_cb preamble_cb;
+	void *preamble_cb_user_data;
 #endif
 };
 

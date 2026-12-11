@@ -23,20 +23,80 @@ extern "C" {
  *
  * Mirror the chip's GetIrqStatus bit positions (DS.SX1261-2.W.APP,
  * 13.3.1), for use with @ref sx126x_irq_timestamp_get. Limited to the
- * sources always enabled on DIO1 (SX126X_IRQ_MASK_REQUIRED in the
- * driver) - the finer-grained demod sub-stages (preamble detected, sync
- * word valid, header valid) aren't exposed here: bench testing found no
- * useful added precision over RX_DONE/TX_DONE, which is where the
- * driver's own TX/RX dwell time is stable enough that what's actually
- * being measured past that point is MCU/radio clock skew, not timing
- * resolution.
+ * sources enabled on DIO1 (SX126X_IRQ_MASK_REQUIRED in the driver).
+ *
+ * SX126X_IRQ_TS_HEADER_VALID is only enabled when
+ * @kconfig{CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP} is on - with it off
+ * it'd fire mid-packet with no consumer. It exists for early-detection
+ * use (did a real frame's header actually decode, well before RX_DONE/
+ * timeout, checked by polling this at the instant a caller expects it to
+ * already have fired rather than waiting on it), not for timing
+ * precision over RX_DONE/TX_DONE: bench testing found no useful
+ * precision gain there, since what's being measured past that point is
+ * MCU/radio clock skew rather than demod timing. It also shares the
+ * driver's single last-IRQ timestamp slot with every other bit, so if it
+ * coalesces into the same work-queue dispatch as RX_DONE - realistic
+ * mid-packet, since DIO1 is edge-triggered and auto-rearms faster than
+ * the workqueue can always keep up - @ref sx126x_irq_timestamp_get
+ * returns true for both but with the same timestamp, that of whichever
+ * edge actually scheduled that dispatch. Fine for "did this stage happen
+ * at all", not for ordering or sub-event timing between them.
+ *
+ * PREAMBLE_DETECTED is also pollable here (same shared-slot caveat as
+ * HEADER_VALID above) in addition to being pushed - see
+ * @ref sx126x_set_preamble_cb - for a caller that only needs "did this
+ * already happen" rather than a real-time notification.
  * @{
  */
-#define SX126X_IRQ_TS_TX_DONE       BIT(0)
-#define SX126X_IRQ_TS_RX_DONE       BIT(1)
-#define SX126X_IRQ_TS_CRC_ERR       BIT(6)
-#define SX126X_IRQ_TS_RX_TX_TIMEOUT BIT(9)
+#define SX126X_IRQ_TS_TX_DONE          BIT(0)
+#define SX126X_IRQ_TS_RX_DONE          BIT(1)
+#define SX126X_IRQ_TS_PREAMBLE_DETECTED BIT(2)
+#define SX126X_IRQ_TS_HEADER_VALID     BIT(4)
+#define SX126X_IRQ_TS_CRC_ERR          BIT(6)
+#define SX126X_IRQ_TS_RX_TX_TIMEOUT    BIT(9)
 /** @} */
+
+/**
+ * @brief Callback for PREAMBLE_DETECTED firing on an in-progress RX.
+ *
+ * Called from the driver's own IRQ workqueue context (not GPIO ISR
+ * context - ordinary kernel calls, including scheduling further work,
+ * are safe from it, same as any other Zephyr work handler), the moment a
+ * preamble is detected - well before the frame finishes and RX_DONE/
+ * timeout eventually resolves the reception. No timestamp is passed:
+ * this is notification only, for a caller that wants to react while the
+ * frame is still arriving (e.g. arm a "did HEADER_VALID follow in time"
+ * check) rather than only finding out in hindsight.
+ *
+ * SYNC_WORD_VALID would have been the more selective choice (fewer false
+ * positives than a plain preamble correlation), but it's a GFSK-only IRQ
+ * source on this chip - it never fires for a LoRa packet, since LoRa's
+ * own sync detection is folded into the preamble/chirp correlation
+ * rather than being a distinct demod stage. PREAMBLE_DETECTED is valid
+ * for both packet types and is in practice the earliest LoRa-mode signal
+ * available before HEADER_VALID.
+ *
+ * @param dev        SX126x LoRa device
+ * @param user_data  As passed to @ref sx126x_set_preamble_cb
+ */
+typedef void (*sx126x_preamble_cb)(const struct device *dev, void *user_data);
+
+/**
+ * @brief Get notified, in real time, when PREAMBLE_DETECTED fires.
+ *
+ * PREAMBLE_DETECTED is already enabled on DIO1 whenever
+ * @kconfig{CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP} is on (see
+ * SX126X_IRQ_MASK_EARLY_DETECT in the driver) - this only registers a
+ * callback for it, with no DIO1/register changes of its own, so it's
+ * safe to call regardless of radio state. With no callback registered
+ * (the default), the bit still fires on DIO1 but is simply not acted on.
+ * One callback for the whole device - a second call replaces the first.
+ *
+ * @param dev        SX126x LoRa device
+ * @param cb         Callback to invoke, or NULL to unregister
+ * @param user_data  Opaque pointer passed through to @p cb
+ */
+void sx126x_set_preamble_cb(const struct device *dev, sx126x_preamble_cb cb, void *user_data);
 
 /**
  * @brief Get a precise timestamp for the most recent occurrence of one
