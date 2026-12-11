@@ -1816,6 +1816,26 @@ static uint32_t sx126x_lora_airtime(const struct device *dev, uint32_t data_len)
 	return (t_preamble_us + t_payload_us + 500) / 1000;
 }
 
+/* Same symbol-time math as sx126x_lora_airtime() above - exposed directly
+ * since nothing here is specific to a frame length, so there's nothing to
+ * compute beyond Tsym itself.
+ */
+static uint32_t sx126x_lora_symbol_time_us(const struct device *dev)
+{
+	struct sx126x_data *data = dev->data;
+	uint32_t bw_hz;
+	int ret;
+
+	if (!data->config_valid || SX126X_IS_GFSK(data)) {
+		return 0;
+	}
+
+	ret = bandwidth_to_hz(data->config.bandwidth, &bw_hz);
+	__ASSERT_NO_MSG(ret == 0);
+
+	return ((1UL << data->config.datarate) * 1000000UL) / bw_hz;
+}
+
 static int sx126x_lora_rssi(const struct device *dev, int16_t *rssi)
 {
 	uint8_t buf[1];
@@ -2011,6 +2031,7 @@ static DEVICE_API(lora, sx126x_lora_api) = {
 	.airtime = sx126x_lora_airtime,
 	.test_cw = sx126x_lora_test_cw,
 	.rssi = sx126x_lora_rssi,
+	.symbol_time_us = sx126x_lora_symbol_time_us,
 };
 
 #ifdef CONFIG_PM_DEVICE

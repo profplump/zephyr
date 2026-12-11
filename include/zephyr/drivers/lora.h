@@ -404,6 +404,13 @@ typedef int (*lora_api_cad_async)(const struct device *dev, lora_cad_cb cb,
 typedef int (*lora_api_rssi)(const struct device *dev, int16_t *rssi);
 
 /**
+ * @brief Callback API for querying one LoRa symbol's duration
+ *
+ * @see lora_symbol_time_us() for argument descriptions.
+ */
+typedef uint32_t (*lora_api_symbol_time_us)(const struct device *dev);
+
+/**
  * @typedef lora_api_recv_duty_cycle()
  * @brief Callback API for blocking receive with duty cycling
  *
@@ -459,6 +466,8 @@ __subsystem struct lora_driver_api {
 	lora_api_cad_async cad_async;
 	/** @driver_ops_optional @copybrief lora_rssi */
 	lora_api_rssi rssi;
+	/** @driver_ops_optional @copybrief lora_symbol_time_us */
+	lora_api_symbol_time_us symbol_time_us;
 	/** @driver_ops_optional @copybrief lora_recv_duty_cycle_async */
 	lora_api_recv_duty_cycle_async recv_duty_cycle_async;
 	/** @driver_ops_optional @copybrief lora_recv_duty_cycle */
@@ -520,6 +529,32 @@ static inline int lora_config_gfsk(const struct device *dev,
 static inline uint32_t lora_airtime(const struct device *dev, uint32_t data_len)
 {
 	return DEVICE_API_GET(lora, dev)->airtime(dev, data_len);
+}
+
+/**
+ * @brief Query the duration of a single LoRa symbol
+ *
+ * @note Uses the current radio configuration from @ref lora_config.
+ *       Tsym = 2^SF / BW, the fixed per-symbol duration @ref lora_airtime
+ *       is itself built from - exposed directly so a caller computing a
+ *       timing quantity of its own doesn't have to duplicate the SF/BW
+ *       math.
+ *
+ * @param dev  LoRa device
+ * @return Symbol duration in microseconds, or 0 if the driver has no
+ *         resolvable value for the current configuration (e.g. a GFSK
+ *         setup, which has no symbol concept) or doesn't implement this
+ *         optional op.
+ */
+static inline uint32_t lora_symbol_time_us(const struct device *dev)
+{
+	const struct lora_driver_api *api = DEVICE_API_GET(lora, dev);
+
+	if (api->symbol_time_us == NULL) {
+		return 0;
+	}
+
+	return api->symbol_time_us(dev);
 }
 
 /**
