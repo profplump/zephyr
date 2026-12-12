@@ -125,6 +125,10 @@ struct sx126x_data {
 	/* Pushed notification on PREAMBLE_DETECTED - see sx126x_set_preamble_cb() */
 	sx126x_preamble_cb preamble_cb;
 	void *preamble_cb_user_data;
+
+	/* Pushed notification on CRC_ERR - see sx126x_set_crc_err_cb() */
+	sx126x_crc_err_cb crc_err_cb;
+	void *crc_err_cb_user_data;
 #endif
 };
 

@@ -945,6 +945,11 @@ static void sx126x_handle_irq_rx_done(const struct device *dev, uint16_t irq_sta
 	if (irq_status & SX126X_IRQ_CRC_ERR) {
 		LOG_WRN("CRC error");
 		result.status = -EIO;
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+		if (data->crc_err_cb != NULL) {
+			data->crc_err_cb(dev, data->crc_err_cb_user_data);
+		}
+#endif
 		goto out;
 	}
 
@@ -1203,6 +1208,23 @@ void sx126x_set_preamble_cb(const struct device *dev, sx126x_preamble_cb cb, voi
 	key = irq_lock();
 	data->preamble_cb = cb;
 	data->preamble_cb_user_data = user_data;
+	irq_unlock(key);
+#else
+	ARG_UNUSED(dev);
+	ARG_UNUSED(cb);
+	ARG_UNUSED(user_data);
+#endif
+}
+
+void sx126x_set_crc_err_cb(const struct device *dev, sx126x_crc_err_cb cb, void *user_data)
+{
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	struct sx126x_data *data = dev->data;
+	unsigned int key;
+
+	key = irq_lock();
+	data->crc_err_cb = cb;
+	data->crc_err_cb_user_data = user_data;
 	irq_unlock(key);
 #else
 	ARG_UNUSED(dev);

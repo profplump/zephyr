@@ -42,10 +42,11 @@ extern "C" {
  * edge actually scheduled that dispatch. Fine for "did this stage happen
  * at all", not for ordering or sub-event timing between them.
  *
- * PREAMBLE_DETECTED is also pollable here (same shared-slot caveat as
- * HEADER_VALID above) in addition to being pushed - see
- * @ref sx126x_set_preamble_cb - for a caller that only needs "did this
- * already happen" rather than a real-time notification.
+ * PREAMBLE_DETECTED and CRC_ERR are each both: still pollable here
+ * (same shared-slot caveat as HEADER_VALID above) for a caller that
+ * only needs "did this already happen" at a point of its own choosing,
+ * but also pushed in real time - see @ref sx126x_set_preamble_cb and
+ * @ref sx126x_set_crc_err_cb respectively.
  * @{
  */
 #define SX126X_IRQ_TS_TX_DONE          BIT(0)
@@ -97,6 +98,41 @@ typedef void (*sx126x_preamble_cb)(const struct device *dev, void *user_data);
  * @param user_data  Opaque pointer passed through to @p cb
  */
 void sx126x_set_preamble_cb(const struct device *dev, sx126x_preamble_cb cb, void *user_data);
+
+/**
+ * @brief Callback for CRC_ERR firing on a completed RX.
+ *
+ * Called from the driver's own IRQ workqueue context (same as
+ * @ref sx126x_preamble_cb), the moment a frame finishes with a bad CRC.
+ * In async mode (@ref lora_recv_async), the driver's own rx_cb never
+ * fires for this case - it delivers good packets and drops bad ones
+ * silently - so this is currently the only way a caller finds out a
+ * reception actually concluded (rather than never having been a real
+ * frame at all; see @ref sx126x_set_preamble_cb's own HEADER_VALID-check
+ * use case, which this complements: once HEADER_VALID has fired, a
+ * caller is guaranteed one of the driver's own rx_cb (good CRC) or this
+ * callback (bad CRC) eventually, not just a timeout).
+ *
+ * @param dev        SX126x LoRa device
+ * @param user_data  As passed to @ref sx126x_set_crc_err_cb
+ */
+typedef void (*sx126x_crc_err_cb)(const struct device *dev, void *user_data);
+
+/**
+ * @brief Get notified, in real time, when a reception concludes with a
+ * bad CRC.
+ *
+ * CRC_ERR is already enabled on DIO1 unconditionally (SX126X_IRQ_MASK_
+ * REQUIRED, needed for the driver's own RX handling) - this only
+ * registers a callback for it, with no DIO1/register changes of its
+ * own, so it's safe to call regardless of radio state. One callback for
+ * the whole device - a second call replaces the first.
+ *
+ * @param dev        SX126x LoRa device
+ * @param cb         Callback to invoke, or NULL to unregister
+ * @param user_data  Opaque pointer passed through to @p cb
+ */
+void sx126x_set_crc_err_cb(const struct device *dev, sx126x_crc_err_cb cb, void *user_data);
 
 /**
  * @brief Get a precise timestamp for the most recent occurrence of one
