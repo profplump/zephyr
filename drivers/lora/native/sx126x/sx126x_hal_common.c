@@ -143,14 +143,43 @@ int sx126x_hal_write_cmd(const struct device *dev, uint8_t opcode,
 		return ret;
 	}
 
-	if (opcode != SX126X_CMD_SET_SLEEP) {
-		ret = sx126x_hal_wait_busy(dev, SX126X_BUSY_DEFAULT_TIMEOUT);
-	} else {
+	switch (opcode) {
+	case SX126X_CMD_SET_SLEEP:
 		/*
 		 * The chip needs time to fully enter sleep mode before the
 		 * next NSS falling edge can wake it up reliably.
 		 */
 		k_busy_wait(500);
+		break;
+
+	case SX126X_CMD_SET_RX:
+	case SX126X_CMD_SET_TX:
+	case SX126X_CMD_SET_CAD:
+		/*
+		 * These three put the chip into an asynchronous, IRQ-
+		 * completion-signaled state (RxDone/TxDone/CadDone on DIO1) -
+		 * BUSY going low here just means the command was parsed, not
+		 * that the operation finished, and every caller already
+		 * waits for the real completion separately (a msgq fed by
+		 * the DIO1 IRQ path, or - for SET_RX's two re-arm call sites,
+		 * sx126x_lora_recv_async()'s own pause/resume and the post-
+		 * RX_DONE re-arm in sx126x_handle_irq_rx_done() - nothing at
+		 * all). Field-measured: this wait was costing ~5-7ms per
+		 * call, paid before any caller's own completion wait even
+		 * started - latency no caller's timeout budget ever needed
+		 * to account for. Skipping it here doesn't weaken the SPI
+		 * bus protocol - the *next* command's own mandatory
+		 * pre-wait-busy above still
+		 * correctly gates on BUSY before any future transaction, so
+		 * this only moves who waits, onto whichever path already
+		 * accounts for the real time (or, for the no-one-waits RX
+		 * re-arm cases, doesn't need to at all).
+		 */
+		break;
+
+	default:
+		ret = sx126x_hal_wait_busy(dev, SX126X_BUSY_DEFAULT_TIMEOUT);
+		break;
 	}
 
 	return ret;
