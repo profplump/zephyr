@@ -1133,9 +1133,28 @@ static void sx126x_irq_work_handler(struct k_work *work)
 	uint32_t delta_cycles = k_cycle_get_32() - data->hal.dio1_raw_cycles;
 	uint64_t delta_ns = k_cyc_to_ns_floor64(delta_cycles);
 	uint64_t now_ns = k_ticks_to_ns_floor64(k_uptime_ticks());
+	uint64_t event_ns = now_ns - delta_ns;
 
-	data->irq_ts.event_uptime_ns = now_ns - delta_ns;
-	data->irq_ts.irq_status = irq_status;
+	if (irq_status & SX126X_IRQ_TX_DONE) {
+		data->irq_ts.tx_done_ns = event_ns;
+	}
+	if (irq_status & SX126X_IRQ_RX_DONE) {
+		data->irq_ts.rx_done_ns = event_ns;
+	}
+	if (irq_status & SX126X_IRQ_HEADER_VALID) {
+		data->irq_ts.header_valid_ns = event_ns;
+	}
+	if (irq_status & SX126X_IRQ_CRC_ERR) {
+		data->irq_ts.crc_err_ns = event_ns;
+	}
+	if (irq_status & SX126X_IRQ_RX_TX_TIMEOUT) {
+		data->irq_ts.rx_tx_timeout_ns = event_ns;
+	}
+	if (irq_status & SX126X_IRQ_PREAMBLE_DETECTED) {
+		data->irq_ts.preamble_detected_ns = event_ns;
+		data->preamble_generation++;
+	}
+	data->irq_ts.ever_status |= irq_status;
 #endif
 
 	LOG_DBG("IRQ status: 0x%04x", irq_status);
@@ -1176,19 +1195,43 @@ bool sx126x_irq_timestamp_get(const struct device *dev, uint16_t irq_bit, uint64
 #if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
 	struct sx126x_data *data = dev->data;
 	unsigned int key;
-	uint64_t event_uptime_ns;
-	uint16_t irq_status;
+	uint64_t ns;
+	uint16_t ever_status;
 
 	key = irq_lock();
-	event_uptime_ns = data->irq_ts.event_uptime_ns;
-	irq_status = data->irq_ts.irq_status;
-	irq_unlock(key);
+	ever_status = data->irq_ts.ever_status;
 
-	if (!(irq_status & irq_bit)) {
+	switch (irq_bit) {
+	case SX126X_IRQ_TS_TX_DONE:
+		ns = data->irq_ts.tx_done_ns;
+		break;
+	case SX126X_IRQ_TS_RX_DONE:
+		ns = data->irq_ts.rx_done_ns;
+		break;
+	case SX126X_IRQ_TS_HEADER_VALID:
+		ns = data->irq_ts.header_valid_ns;
+		break;
+	case SX126X_IRQ_TS_CRC_ERR:
+		ns = data->irq_ts.crc_err_ns;
+		break;
+	case SX126X_IRQ_TS_RX_TX_TIMEOUT:
+		ns = data->irq_ts.rx_tx_timeout_ns;
+		break;
+	case SX126X_IRQ_TS_PREAMBLE_DETECTED:
+		ns = data->irq_ts.preamble_detected_ns;
+		break;
+	default:
+		irq_unlock(key);
 		return false;
 	}
 
-	*ns_out = event_uptime_ns;
+	irq_unlock(key);
+
+	if (!(ever_status & irq_bit)) {
+		return false;
+	}
+
+	*ns_out = ns;
 
 	return true;
 #else
@@ -1196,6 +1239,24 @@ bool sx126x_irq_timestamp_get(const struct device *dev, uint16_t irq_bit, uint64
 	ARG_UNUSED(irq_bit);
 	ARG_UNUSED(ns_out);
 	return false;
+#endif
+}
+
+uint32_t sx126x_preamble_generation_get(const struct device *dev)
+{
+#if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	struct sx126x_data *data = dev->data;
+	unsigned int key;
+	uint32_t generation;
+
+	key = irq_lock();
+	generation = data->preamble_generation;
+	irq_unlock(key);
+
+	return generation;
+#else
+	ARG_UNUSED(dev);
+	return 0;
 #endif
 }
 

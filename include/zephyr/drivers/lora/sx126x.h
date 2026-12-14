@@ -42,10 +42,11 @@ extern "C" {
  * edge actually scheduled that dispatch. Fine for "did this stage happen
  * at all", not for ordering or sub-event timing between them.
  *
- * PREAMBLE_DETECTED and CRC_ERR are each both: still pollable here
- * (same shared-slot caveat as HEADER_VALID above) for a caller that
- * only needs "did this already happen" at a point of its own choosing,
- * but also pushed in real time - see @ref sx126x_set_preamble_cb and
+ * PREAMBLE_DETECTED and CRC_ERR are each both: pollable here, now each
+ * backed by its own timestamp field rather than sharing one slot with
+ * every other bit, for a caller that only needs "did this already
+ * happen" at a point of its own choosing - but also still pushed in
+ * real time, see @ref sx126x_set_preamble_cb and
  * @ref sx126x_set_crc_err_cb respectively.
  * @{
  */
@@ -147,6 +148,26 @@ void sx126x_set_crc_err_cb(const struct device *dev, sx126x_crc_err_cb cb, void 
  *         @kconfig{CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP} is disabled)
  */
 bool sx126x_irq_timestamp_get(const struct device *dev, uint16_t irq_bit, uint64_t *ns_out);
+
+/**
+ * @brief Get the number of PREAMBLE_DETECTED events seen so far.
+ *
+ * Own-use state-cache plumbing, not shaped for upstream: a cheap,
+ * wraparound-safe "did anything new happen" check for a caller that polls
+ * at its own decision points instead of registering a callback just to
+ * record that a preamble occurred. Compare against a value saved from an
+ * earlier call - any difference means at least one new PREAMBLE_DETECTED
+ * fired in between; @ref sx126x_irq_timestamp_get with
+ * @ref SX126X_IRQ_TS_PREAMBLE_DETECTED then gives its timestamp. This
+ * reports only that a preamble happened, never what it means for a
+ * reception still in flight - that interpretation belongs with the caller.
+ *
+ * @param dev  SX126x LoRa device
+ * @return The current generation count (0 before
+ *         @kconfig{CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP} is enabled, or
+ *         before the first PREAMBLE_DETECTED)
+ */
+uint32_t sx126x_preamble_generation_get(const struct device *dev);
 
 #ifdef __cplusplus
 }

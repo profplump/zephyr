@@ -117,10 +117,31 @@ struct sx126x_data {
 	const struct device *dev;
 
 #if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
+	/* Own-use state cache, not shaped for upstream: one timestamp per IRQ
+	 * source instead of a single shared slot, so a bit that coalesces
+	 * into the same work-queue dispatch as another no longer clobbers
+	 * it (see sx126x_irq_timestamp_get()'s own doc for the ambiguity
+	 * this replaces). ever_status is a sticky OR, never cleared, so a
+	 * bit's timestamp stays readable until that same bit fires again -
+	 * unlike the old shared-slot irq_status, it's never invalidated by
+	 * an unrelated bit's later dispatch.
+	 */
 	struct {
-		uint64_t event_uptime_ns;
-		uint16_t irq_status;
+		uint64_t tx_done_ns;
+		uint64_t rx_done_ns;
+		uint64_t header_valid_ns;
+		uint64_t crc_err_ns;
+		uint64_t rx_tx_timeout_ns;
+		uint64_t preamble_detected_ns;
+		uint16_t ever_status;
 	} irq_ts;
+
+	/* Bumped once on every PREAMBLE_DETECTED - a caller compares this
+	 * against a value it cached from an earlier read to tell "did a new
+	 * preamble happen since I last looked" without the driver having to
+	 * know why that matters. See sx126x_preamble_generation_get().
+	 */
+	uint32_t preamble_generation;
 
 	/* Pushed notification on PREAMBLE_DETECTED - see sx126x_set_preamble_cb() */
 	sx126x_preamble_cb preamble_cb;
