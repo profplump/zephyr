@@ -871,19 +871,27 @@ static int sx126x_ensure_ready(const struct device *dev)
 	return 0;
 }
 
-static void sx126x_handle_irq_tx_done(const struct device *dev)
+/* Shared tail for every way a TX op can conclude - ordinary send/send_async,
+ * the cad.mode == LORA_CAD_MODE_LBT path's busy/error/success outcomes, and
+ * a HW TX timeout - so the signal/tx_msgq delivery lives in one place.
+ */
+static void sx126x_deliver_tx_result(const struct device *dev, int status)
 {
 	struct sx126x_data *data = dev->data;
-	struct sx126x_tx_result result = { .status = 0 };
-
-	LOG_DBG("TX done");
-	sx126x_set_sleep(dev);
+	struct sx126x_tx_result result = { .status = status };
 
 	if (data->tx_async_signal != NULL) {
-		k_poll_signal_raise(data->tx_async_signal, 0);
+		k_poll_signal_raise(data->tx_async_signal, status);
 		data->tx_async_signal = NULL;
 	}
 	k_msgq_put(&data->tx_msgq, &result, K_NO_WAIT);
+}
+
+static void sx126x_handle_irq_tx_done(const struct device *dev)
+{
+	LOG_DBG("TX done");
+	sx126x_set_sleep(dev);
+	sx126x_deliver_tx_result(dev, 0);
 }
 
 static void sx126x_rx_restart(const struct device *dev)
@@ -1011,14 +1019,55 @@ static void sx126x_handle_irq_cad_done_recv(const struct device *dev, bool activ
 	k_msgq_put(&data->rx_msgq, &result, K_NO_WAIT);
 }
 
+/*
+ * CadDone for lora_send_async()'s cad.mode == LORA_CAD_MODE_LBT path
+ * (data->state == SX126X_STATE_CAD_TX, exit mode CAD_ONLY). On activity,
+ * this is the whole op's result: deliver -EBUSY the same way an ordinary
+ * send delivers any other outcome. On a clear channel, send_async()
+ * already staged the packet (params/FIFO/TX-modulation workaround)
+ * before issuing SetCAD - none of those registers matter to CAD - so the
+ * only things left between "channel is clear" and "radio is
+ * transmitting" are RF-path + SetTx, issued right here with no
+ * intervening sleep/wake round-trip.
+ *
+ * data->state is deliberately left at SX126X_STATE_CAD_TX rather than
+ * folded back to REST_STATE or advanced to SX126X_STATE_TX:
+ * sx126x_handle_irq_tx_done()/sx126x_handle_irq_timeout() both call
+ * sx126x_set_sleep() unconditionally on their way to delivering a result,
+ * which resets data->state regardless of which state got it there, so
+ * nothing downstream needs to tell this apart from an ordinary TX.
+ */
+static void sx126x_handle_irq_cad_done_send(const struct device *dev, bool activity_detected)
+{
+	int ret;
+
+	if (activity_detected) {
+		LOG_DBG("LBT: channel busy, not transmitting");
+		sx126x_set_sleep(dev);
+		sx126x_deliver_tx_result(dev, -EBUSY);
+		return;
+	}
+
+	sx126x_set_rf_path(dev, true, true);
+
+	ret = sx126x_set_tx(dev, 10000);
+	if (ret < 0) {
+		LOG_ERR("LBT: SetTx failed: %d", ret);
+		sx126x_set_sleep(dev);
+		sx126x_deliver_tx_result(dev, ret);
+	}
+}
+
 static void sx126x_handle_irq_cad_done(const struct device *dev, uint16_t irq_status)
 {
 	struct sx126x_data *data = dev->data;
 	bool activity_detected = (irq_status & SX126X_IRQ_CAD_ACTIVITY_DETECTED) != 0;
 
-	LOG_DBG("CAD done: activity=%d, purpose=%d", activity_detected, data->cad_purpose);
+	LOG_DBG("CAD done: activity=%d", activity_detected);
 
-	if (data->cad_purpose == SX126X_CAD_PURPOSE_RECV) {
+	if (atomic_get(&data->state) == SX126X_STATE_CAD_TX) {
+		sx126x_handle_irq_cad_done_send(dev, activity_detected);
+	} else if (data->cad_purpose == SX126X_CAD_PURPOSE_RECV) {
 		sx126x_handle_irq_cad_done_recv(dev, activity_detected);
 	} else {
 		sx126x_handle_irq_cad_done_query(dev, activity_detected);
@@ -1043,11 +1092,7 @@ static void sx126x_handle_irq_timeout(const struct device *dev)
 	sx126x_set_sleep(dev);
 
 	if (data->tx_async_signal != NULL) {
-		struct sx126x_tx_result result = { .status = -ETIMEDOUT };
-
-		k_poll_signal_raise(data->tx_async_signal, -ETIMEDOUT);
-		data->tx_async_signal = NULL;
-		k_msgq_put(&data->tx_msgq, &result, K_NO_WAIT);
+		sx126x_deliver_tx_result(dev, -ETIMEDOUT);
 	} else if (data->rx_cb == NULL) {
 		/* Sync RX timeout */
 		struct sx126x_rx_result result = { .status = -EAGAIN };
@@ -1240,6 +1285,7 @@ static int sx126x_lora_send_async(const struct device *dev,
 				  struct k_poll_signal *async)
 {
 	struct sx126x_data *data = dev->data;
+	bool lbt = data->config.cad.mode == LORA_CAD_MODE_LBT && !SX126X_IS_GFSK(data);
 	int ret;
 
 	if (!data->config_valid) {
@@ -1262,7 +1308,8 @@ static int sx126x_lora_send_async(const struct device *dev,
 		return -EINVAL;
 	}
 
-	if (!atomic_cas(&data->state, SX126X_REST_STATE, SX126X_STATE_TX)) {
+	if (!atomic_cas(&data->state, SX126X_REST_STATE,
+			lbt ? SX126X_STATE_CAD_TX : SX126X_STATE_TX)) {
 		LOG_ERR("Busy");
 		return -EBUSY;
 	}
@@ -1297,11 +1344,20 @@ static int sx126x_lora_send_async(const struct device *dev,
 		goto out_error;
 	}
 
-	/* Enable antenna and set TX path */
-	sx126x_set_rf_path(dev, true, true);
+	if (lbt) {
+		/* Listen first: the payload above is already staged, so once
+		 * CAD comes back clear, sx126x_handle_irq_cad_done_send()
+		 * goes straight to RF-path + SetTx with no further setup.
+		 */
+		sx126x_set_rf_path(dev, true, false);
+		ret = sx126x_cad_start(dev, SX126X_CAD_EXIT_MODE_CAD_ONLY);
+	} else {
+		/* Enable antenna and set TX path */
+		sx126x_set_rf_path(dev, true, true);
 
-	/* Start transmission with 10 second timeout */
-	ret = sx126x_set_tx(dev, 10000);
+		/* Start transmission with 10 second timeout */
+		ret = sx126x_set_tx(dev, 10000);
+	}
 	if (ret < 0) {
 		goto out_error;
 	}
