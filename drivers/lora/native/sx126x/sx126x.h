@@ -19,6 +19,26 @@ enum sx126x_state {
 	SX126X_STATE_TX,
 	SX126X_STATE_RX,
 	SX126X_STATE_RX_DUTY_CYCLE,
+	SX126X_STATE_CAD,
+};
+
+/*
+ * What a CAD_DONE IRQ arriving in SX126X_STATE_CAD is for - set by
+ * whichever op issued the CAD, read back by sx126x_handle_irq_cad_done()
+ * to know where the result goes.
+ */
+enum sx126x_cad_purpose {
+	/* A bare lora_cad()/lora_cad_async() query: result goes to
+	 * cad_msgq (sync) or cad_cb (async). Exit mode CAD_ONLY.
+	 */
+	SX126X_CAD_PURPOSE_QUERY,
+	/* cad.mode == LORA_CAD_MODE_RX, from sx126x_lora_recv(). Exit mode
+	 * CAD_RX: on a detection the radio has already dropped into RX
+	 * with no driver action needed, so handle_irq_rx_done() takes it
+	 * from there; "no activity" is the whole result, delivered to
+	 * rx_msgq like any other recv() outcome.
+	 */
+	SX126X_CAD_PURPOSE_RECV,
 };
 
 struct sx126x_tx_result {
@@ -29,6 +49,11 @@ struct sx126x_rx_result {
 	int16_t rssi;
 	int8_t snr;
 	uint8_t len;
+	int status;
+};
+
+struct sx126x_cad_result {
+	/* 0 = clear, 1 = activity detected, <0 = error */
 	int status;
 };
 
@@ -62,6 +87,19 @@ struct sx126x_data {
 	/* Async RX callback */
 	lora_recv_cb rx_cb;
 	void *rx_cb_user_data;
+
+	/* lora_cad() completion via message queue */
+	struct k_msgq cad_msgq;
+	struct sx126x_cad_result cad_result;
+
+	/* Async CAD callback (lora_cad_async()) */
+	lora_cad_cb cad_cb;
+	void *cad_cb_user_data;
+
+	/* What an in-flight SX126X_STATE_CAD op is for - see
+	 * enum sx126x_cad_purpose.
+	 */
+	enum sx126x_cad_purpose cad_purpose;
 
 	/* RX duty cycle parameters (in SX126x timeout ticks) */
 	struct {

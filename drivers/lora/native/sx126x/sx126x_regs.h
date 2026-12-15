@@ -201,6 +201,20 @@
 #define SX126X_LORA_IQ_STANDARD             0x00
 #define SX126X_LORA_IQ_INVERTED             0x01
 
+/* CAD symbol count (for SET_CAD_PARAMS) */
+#define SX126X_CAD_ON_1_SYMB                0x00
+#define SX126X_CAD_ON_2_SYMB                0x01
+#define SX126X_CAD_ON_4_SYMB                0x02
+#define SX126X_CAD_ON_8_SYMB                0x03
+#define SX126X_CAD_ON_16_SYMB               0x04
+
+/* CAD exit mode (for SET_CAD_PARAMS): CAD_ONLY returns to STDBY_RC
+ * regardless of the result; CAD_RX drops straight into RX on a detection,
+ * skipping the sleep/wake a caller re-issuing SetRx itself would pay.
+ */
+#define SX126X_CAD_EXIT_MODE_CAD_ONLY       0x00
+#define SX126X_CAD_EXIT_MODE_CAD_RX         0x01
+
 /* TX Power Ramp Time (for SET_TX_PARAMS) */
 #define SX126X_RAMP_10_US                   0x00
 #define SX126X_RAMP_20_US                   0x01

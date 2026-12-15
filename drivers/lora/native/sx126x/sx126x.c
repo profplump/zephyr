@@ -21,6 +21,11 @@ LOG_MODULE_REGISTER(sx126x, CONFIG_LORA_LOG_LEVEL);
 
 #define SX126X_SF56_MIN_PREAMBLE_LEN	12
 
+/* IRQ sources the driver's own TX/RX/CAD/timeout handling needs on DIO1. */
+#define SX126X_IRQ_MASK_REQUIRED \
+	(SX126X_IRQ_TX_DONE | SX126X_IRQ_RX_DONE | SX126X_IRQ_RX_TX_TIMEOUT | SX126X_IRQ_CRC_ERR | \
+	 SX126X_IRQ_CAD_DONE | SX126X_IRQ_CAD_ACTIVITY_DETECTED)
+
 #ifdef CONFIG_LORA_GFSK
 #define SX126X_IS_GFSK(data) ((data)->gfsk)
 #else
@@ -405,6 +410,160 @@ static int sx126x_set_rx(const struct device *dev, uint32_t timeout_ms)
 	return sx126x_hal_write_cmd(dev, SX126X_CMD_SET_RX, buf, 3);
 }
 
+static int sx126x_cad_symbol_num_to_reg(enum lora_cad_symbol_num symbol_num, uint8_t *reg)
+{
+	switch (symbol_num) {
+	case LORA_CAD_SYMB_1:
+		*reg = SX126X_CAD_ON_1_SYMB;
+		return 0;
+	case LORA_CAD_SYMB_2:
+		*reg = SX126X_CAD_ON_2_SYMB;
+		return 0;
+	case LORA_CAD_SYMB_4:
+		*reg = SX126X_CAD_ON_4_SYMB;
+		return 0;
+	case LORA_CAD_SYMB_8:
+		*reg = SX126X_CAD_ON_8_SYMB;
+		return 0;
+	case LORA_CAD_SYMB_16:
+		*reg = SX126X_CAD_ON_16_SYMB;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * Per-SF detDetMin/cadDetPeak/cadSymbolNum defaults, from Semtech AN1200.48
+ * ("SX126x CAD Performance Evaluation") Tables 1 and 43 - the "best
+ * settings" rows, which pick the symbol count each SF needs for reliable
+ * detection without false positives, rather than the lower-power 2-symbol
+ * alternative also published there. AN1200.48 only characterizes 125kHz
+ * and 500kHz; a config using any other bandwidth must supply explicit
+ * cad.detection_peak/detection_minimum (and usually symbol_num) of its own.
+ */
+struct sx126x_cad_defaults {
+	uint8_t det_min;
+	uint8_t det_peak;
+	enum lora_cad_symbol_num symbol_num;
+};
+
+static int sx126x_cad_lookup_defaults(enum lora_signal_bandwidth bandwidth,
+				      enum lora_datarate datarate,
+				      struct sx126x_cad_defaults *out)
+{
+	static const struct sx126x_cad_defaults bw_125khz[] = {
+		[SF_7]  = { 10, 22, LORA_CAD_SYMB_2 },
+		[SF_8]  = { 10, 22, LORA_CAD_SYMB_2 },
+		[SF_9]  = { 10, 23, LORA_CAD_SYMB_4 },
+		[SF_10] = { 10, 24, LORA_CAD_SYMB_4 },
+		[SF_11] = { 10, 25, LORA_CAD_SYMB_4 },
+		[SF_12] = { 10, 28, LORA_CAD_SYMB_4 },
+	};
+	static const struct sx126x_cad_defaults bw_500khz[] = {
+		[SF_7]  = { 10, 21, LORA_CAD_SYMB_4 },
+		[SF_8]  = { 10, 22, LORA_CAD_SYMB_4 },
+		[SF_9]  = { 10, 22, LORA_CAD_SYMB_4 },
+		[SF_10] = { 10, 23, LORA_CAD_SYMB_4 },
+		[SF_11] = { 10, 25, LORA_CAD_SYMB_4 },
+		[SF_12] = { 10, 29, LORA_CAD_SYMB_8 },
+	};
+	const struct sx126x_cad_defaults *table;
+
+	if (bandwidth == BW_125_KHZ) {
+		table = bw_125khz;
+	} else if (bandwidth == BW_500_KHZ) {
+		table = bw_500khz;
+	} else {
+		return -ENOTSUP;
+	}
+
+	if (datarate < SF_7 || datarate > SF_12) {
+		return -EINVAL;
+	}
+
+	*out = table[datarate];
+	return 0;
+}
+
+/*
+ * Resolve the symbol-count register value and det_peak/det_min to use for
+ * a CAD op from the current config, falling back to the AN1200.48 defaults
+ * above for whichever of symbol_num/detection_peak/detection_minimum the
+ * caller left at 0. Shared by every CAD consumer (lora_cad(),
+ * lora_cad_async(), and lora_recv()'s cad.mode == LORA_CAD_MODE_RX path) so
+ * the fallback logic lives in exactly one place.
+ */
+static int sx126x_cad_resolve_params(const struct device *dev, uint8_t *symbol_num_reg,
+				     uint8_t *det_peak, uint8_t *det_min)
+{
+	struct sx126x_data *data = dev->data;
+	struct sx126x_cad_defaults defaults;
+	enum lora_cad_symbol_num symbol_num = data->config.cad.symbol_num;
+	int ret;
+
+	*det_peak = data->config.cad.detection_peak;
+	*det_min = data->config.cad.detection_minimum;
+
+	if (symbol_num == 0 || *det_peak == 0 || *det_min == 0) {
+		ret = sx126x_cad_lookup_defaults(data->config.bandwidth, data->config.datarate,
+						 &defaults);
+		if (ret < 0) {
+			LOG_ERR("No CAD defaults for this bandwidth/SF; "
+				"set cad.symbol_num/detection_peak/detection_minimum explicitly");
+			return ret;
+		}
+		symbol_num = symbol_num ? symbol_num : defaults.symbol_num;
+		*det_peak = *det_peak ? *det_peak : defaults.det_peak;
+		*det_min = *det_min ? *det_min : defaults.det_min;
+	}
+
+	return sx126x_cad_symbol_num_to_reg(symbol_num, symbol_num_reg);
+}
+
+static int sx126x_set_cad_params(const struct device *dev, uint8_t symbol_num_reg,
+				 uint8_t det_peak, uint8_t det_min, uint8_t exit_mode,
+				 uint32_t timeout)
+{
+	uint8_t buf[7];
+
+	buf[0] = symbol_num_reg;
+	buf[1] = det_peak;
+	buf[2] = det_min;
+	buf[3] = exit_mode;
+	sys_put_be24(timeout, &buf[4]);
+
+	return sx126x_hal_write_cmd(dev, SX126X_CMD_SET_CAD_PARAMS, buf, 7);
+}
+
+static int sx126x_set_cad(const struct device *dev)
+{
+	return sx126x_hal_write_cmd(dev, SX126X_CMD_SET_CAD, NULL, 0);
+}
+
+/*
+ * Issue SetCadParams/SetCad for a CAD op already resolved by the caller
+ * (packet type must already be LoRa - CAD is a LoRa-only operation).
+ * Common tail for every CAD entry point.
+ */
+static int sx126x_cad_start(const struct device *dev, uint8_t exit_mode)
+{
+	uint8_t symbol_num_reg, det_peak, det_min;
+	int ret;
+
+	ret = sx126x_cad_resolve_params(dev, &symbol_num_reg, &det_peak, &det_min);
+	if (ret < 0) {
+		return ret;
+	}
+
+	ret = sx126x_set_cad_params(dev, symbol_num_reg, det_peak, det_min, exit_mode, 0);
+	if (ret < 0) {
+		return ret;
+	}
+
+	return sx126x_set_cad(dev);
+}
+
 static int sx126x_get_rx_buffer_status(const struct device *dev,
 				       uint8_t *payload_len, uint8_t *offset)
 {
@@ -557,9 +716,9 @@ static int sx126x_chip_init(const struct device *dev)
 		return ret;
 	}
 
-	/* Configure IRQs on DIO1: TX done, RX done, timeout */
-	uint16_t irq_mask = SX126X_IRQ_TX_DONE | SX126X_IRQ_RX_DONE |
-			    SX126X_IRQ_RX_TX_TIMEOUT | SX126X_IRQ_CRC_ERR;
+	/* Configure IRQs on DIO1: TX done, RX done, CAD done, timeout */
+	uint16_t irq_mask = SX126X_IRQ_MASK_REQUIRED;
+
 	ret = sx126x_set_dio_irq_params(dev, irq_mask, irq_mask, 0, 0);
 	if (ret < 0) {
 		LOG_ERR("Set IRQ params failed: %d", ret);
@@ -803,6 +962,69 @@ out:
 	}
 }
 
+/*
+ * CadDone for a bare lora_cad()/lora_cad_async() query (exit mode was
+ * CAD_ONLY, so the radio is already back in STDBY_RC regardless of the
+ * result). Delivered to cad_cb if the caller went async, otherwise to
+ * cad_msgq for the blocking lora_cad() to pick up.
+ */
+static void sx126x_handle_irq_cad_done_query(const struct device *dev, bool activity_detected)
+{
+	struct sx126x_data *data = dev->data;
+	struct sx126x_cad_result result = { .status = activity_detected ? 1 : 0 };
+
+	/* sx126x_set_sleep() already folds data->state back to REST_STATE */
+	sx126x_set_sleep(dev);
+
+	if (data->cad_cb != NULL) {
+		lora_cad_cb cb = data->cad_cb;
+
+		data->cad_cb = NULL;
+		cb(dev, activity_detected, data->cad_cb_user_data);
+		return;
+	}
+
+	k_msgq_put(&data->cad_msgq, &result, K_NO_WAIT);
+}
+
+/*
+ * CadDone for lora_recv()'s cad.mode == LORA_CAD_MODE_RX path (exit mode
+ * was CAD_RX). On a detection the radio has already dropped into RX
+ * autonomously - nothing to do here but hand the state over to the normal
+ * RX_DONE/timeout handling. On "no activity" the radio is back in
+ * STDBY_RC and there is nothing to receive: deliver that the same way an
+ * ordinary lora_recv() delivers any other result, via rx_msgq.
+ */
+static void sx126x_handle_irq_cad_done_recv(const struct device *dev, bool activity_detected)
+{
+	struct sx126x_data *data = dev->data;
+
+	if (activity_detected) {
+		atomic_set(&data->state, SX126X_STATE_RX);
+		return;
+	}
+
+	sx126x_set_sleep(dev);
+
+	struct sx126x_rx_result result = { .status = 0 };
+
+	k_msgq_put(&data->rx_msgq, &result, K_NO_WAIT);
+}
+
+static void sx126x_handle_irq_cad_done(const struct device *dev, uint16_t irq_status)
+{
+	struct sx126x_data *data = dev->data;
+	bool activity_detected = (irq_status & SX126X_IRQ_CAD_ACTIVITY_DETECTED) != 0;
+
+	LOG_DBG("CAD done: activity=%d, purpose=%d", activity_detected, data->cad_purpose);
+
+	if (data->cad_purpose == SX126X_CAD_PURPOSE_RECV) {
+		sx126x_handle_irq_cad_done_recv(dev, activity_detected);
+	} else {
+		sx126x_handle_irq_cad_done_query(dev, activity_detected);
+	}
+}
+
 static void sx126x_handle_irq_timeout(const struct device *dev)
 {
 	struct sx126x_data *data = dev->data;
@@ -862,6 +1084,10 @@ static void sx126x_irq_work_handler(struct k_work *work)
 
 	if (irq_status & SX126X_IRQ_RX_TX_TIMEOUT) {
 		sx126x_handle_irq_timeout(dev);
+	}
+
+	if (irq_status & SX126X_IRQ_CAD_DONE) {
+		sx126x_handle_irq_cad_done(dev, irq_status);
 	}
 
 	/* Re-enable the DIO1 interrupt for the next event (unless sleeping) */
@@ -1121,6 +1347,7 @@ static int sx126x_lora_recv(const struct device *dev, uint8_t *data_buf,
 {
 	struct sx126x_data *data = dev->data;
 	struct sx126x_rx_result result;
+	bool cad_first = data->config.cad.mode == LORA_CAD_MODE_RX && !SX126X_IS_GFSK(data);
 	uint32_t timeout_ms;
 	int ret;
 
@@ -1129,7 +1356,8 @@ static int sx126x_lora_recv(const struct device *dev, uint8_t *data_buf,
 		return -EINVAL;
 	}
 
-	if (!atomic_cas(&data->state, SX126X_REST_STATE, SX126X_STATE_RX)) {
+	if (!atomic_cas(&data->state, SX126X_REST_STATE,
+			cad_first ? SX126X_STATE_CAD : SX126X_STATE_RX)) {
 		LOG_ERR("Busy");
 		return -EBUSY;
 	}
@@ -1144,9 +1372,16 @@ static int sx126x_lora_recv(const struct device *dev, uint8_t *data_buf,
 	}
 
 	data->rx_cb = NULL;
+	data->cad_purpose = SX126X_CAD_PURPOSE_RECV;
 	k_msgq_purge(&data->rx_msgq);
 
-	/* Set packet parameters for variable length reception */
+	/*
+	 * Set packet parameters up front even for the CAD-first path: CAD
+	 * doesn't touch them, and a detection drops the radio straight into
+	 * RX with no driver round-trip in between (see
+	 * sx126x_handle_irq_cad_done_recv()), so they need to already be in
+	 * place.
+	 */
 	ret = sx126x_set_configured_packet_params(dev, SX126X_MAX_PAYLOAD_LEN);
 	if (ret < 0) {
 		sx126x_set_sleep(dev);
@@ -1154,13 +1389,17 @@ static int sx126x_lora_recv(const struct device *dev, uint8_t *data_buf,
 		return ret;
 	}
 
-	/* Enable antenna and set RX path */
+	/* Enable antenna and set RX path - CAD senses on the same path */
 	sx126x_set_rf_path(dev, true, false);
 
-	/* Start reception (0 = continuous for K_FOREVER) */
-	timeout_ms = K_TIMEOUT_EQ(timeout, K_FOREVER)
-		     ? 0 : k_ticks_to_ms_ceil32(timeout.ticks);
-	ret = sx126x_set_rx(dev, timeout_ms);
+	if (cad_first) {
+		ret = sx126x_cad_start(dev, SX126X_CAD_EXIT_MODE_CAD_RX);
+	} else {
+		/* Start reception (0 = continuous for K_FOREVER) */
+		timeout_ms = K_TIMEOUT_EQ(timeout, K_FOREVER)
+			     ? 0 : k_ticks_to_ms_ceil32(timeout.ticks);
+		ret = sx126x_set_rx(dev, timeout_ms);
+	}
 	if (ret < 0) {
 		sx126x_set_sleep(dev);
 		k_mutex_unlock(&data->lock);
@@ -1535,6 +1774,114 @@ static int sx126x_lora_rssi(const struct device *dev, int16_t *rssi)
 	return ret;
 }
 
+/*
+ * Shared setup for both CAD entry points: validate, claim the modem, wake
+ * it, and set the RF path to RX (CAD senses on the same path a receive
+ * would use). Leaves the chip in STDBY_RC with the mutex held and
+ * data->cad_purpose set to QUERY; the caller issues SetCadParams/SetCad
+ * itself via sx126x_cad_start() and unlocks.
+ */
+static int sx126x_cad_query_begin(const struct device *dev)
+{
+	struct sx126x_data *data = dev->data;
+	int ret;
+
+	if (!data->config_valid) {
+		LOG_ERR("Not configured");
+		return -EINVAL;
+	}
+
+	if (SX126X_IS_GFSK(data)) {
+		LOG_ERR("CAD is a LoRa-only operation");
+		return -ENOTSUP;
+	}
+
+	if (!atomic_cas(&data->state, SX126X_REST_STATE, SX126X_STATE_CAD)) {
+		LOG_ERR("Busy");
+		return -EBUSY;
+	}
+
+	k_mutex_lock(&data->lock, K_FOREVER);
+
+	ret = sx126x_ensure_ready(dev);
+	if (ret < 0) {
+		k_mutex_unlock(&data->lock);
+		atomic_set(&data->state, SX126X_REST_STATE);
+		return ret;
+	}
+
+	data->cad_purpose = SX126X_CAD_PURPOSE_QUERY;
+	sx126x_set_rf_path(dev, true, false);
+
+	ret = sx126x_cad_start(dev, SX126X_CAD_EXIT_MODE_CAD_ONLY);
+	if (ret < 0) {
+		sx126x_set_sleep(dev);
+		k_mutex_unlock(&data->lock);
+		return ret;
+	}
+
+	return 0;
+}
+
+static int sx126x_lora_cad(const struct device *dev, k_timeout_t timeout)
+{
+	struct sx126x_data *data = dev->data;
+	struct sx126x_cad_result result;
+	int ret;
+
+	k_msgq_purge(&data->cad_msgq);
+	data->cad_cb = NULL;
+
+	ret = sx126x_cad_query_begin(dev);
+	if (ret < 0) {
+		return ret;
+	}
+
+	k_mutex_unlock(&data->lock);
+
+	ret = k_msgq_get(&data->cad_msgq, &result, timeout);
+	if (ret < 0) {
+		LOG_DBG("CAD timeout");
+		k_mutex_lock(&data->lock, K_FOREVER);
+		sx126x_set_standby(dev, SX126X_STANDBY_RC);
+		sx126x_set_sleep(dev);
+		k_mutex_unlock(&data->lock);
+		return -ETIMEDOUT;
+	}
+
+	return result.status;
+}
+
+static int sx126x_lora_cad_async(const struct device *dev, lora_cad_cb cb, void *user_data)
+{
+	struct sx126x_data *data = dev->data;
+	int ret;
+
+	if (cb == NULL) {
+		k_mutex_lock(&data->lock, K_FOREVER);
+		data->cad_cb = NULL;
+		data->cad_cb_user_data = NULL;
+		if (atomic_cas(&data->state, SX126X_STATE_CAD, SX126X_STATE_IDLE)) {
+			sx126x_set_standby(dev, SX126X_STANDBY_RC);
+			sx126x_set_sleep(dev);
+		}
+		k_mutex_unlock(&data->lock);
+		return 0;
+	}
+
+	data->cad_cb = cb;
+	data->cad_cb_user_data = user_data;
+
+	ret = sx126x_cad_query_begin(dev);
+	if (ret < 0) {
+		data->cad_cb = NULL;
+		return ret;
+	}
+
+	k_mutex_unlock(&data->lock);
+	return 0;
+}
+
 static int sx126x_lora_test_cw(const struct device *dev, uint32_t frequency,
 			       int8_t tx_power, uint16_t duration)
 {
@@ -1603,6 +1950,8 @@ static DEVICE_API(lora, sx126x_lora_api) = {
 	.recv_async = sx126x_lora_recv_async,
 	.recv_duty_cycle = sx126x_lora_recv_duty_cycle,
 	.recv_duty_cycle_async = sx126x_lora_recv_duty_cycle_async,
+	.cad = sx126x_lora_cad,
+	.cad_async = sx126x_lora_cad_async,
 	.airtime = sx126x_lora_airtime,
 	.test_cw = sx126x_lora_test_cw,
 	.rssi = sx126x_lora_rssi,
@@ -1635,6 +1984,8 @@ static int sx126x_init(const struct device *dev)
 		    sizeof(struct sx126x_tx_result), 1);
 	k_msgq_init(&data->rx_msgq, (char *)&data->rx_result,
 		    sizeof(struct sx126x_rx_result), 1);
+	k_msgq_init(&data->cad_msgq, (char *)&data->cad_result,
+		    sizeof(struct sx126x_cad_result), 1);
 	k_work_init(&data->irq_work, sx126x_irq_work_handler);
 	data->dev = dev;
 	atomic_set(&data->state, SX126X_STATE_IDLE);
