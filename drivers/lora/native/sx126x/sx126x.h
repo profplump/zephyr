@@ -22,6 +22,7 @@ enum sx126x_state {
 	SX126X_STATE_RX_DUTY_CYCLE,
 	SX126X_STATE_CAD,
 	SX126X_STATE_CAD_TX,
+	SX126X_STATE_CAD_TX_EXT,
 };
 
 /*
@@ -56,6 +57,11 @@ struct sx126x_rx_result {
 
 struct sx126x_cad_result {
 	/* 0 = clear, 1 = activity detected, <0 = error */
+	int status;
+};
+
+struct sx126x_lbt_result {
+	/* 1 = channel busy, nothing transmitted; 0 = sent; <0 = error */
 	int status;
 };
 
@@ -102,6 +108,21 @@ struct sx126x_data {
 	 * enum sx126x_cad_purpose.
 	 */
 	enum sx126x_cad_purpose cad_purpose;
+
+	/* sx126x_lora_send_lbt() completion via message queue. Own-use,
+	 * not shaped for upstream - see the function's own doc comment for
+	 * why this needs a dedicated fast-fail path the generic cad.mode ==
+	 * LORA_CAD_MODE_LBT handling in send_async() can't provide.
+	 */
+	struct k_msgq lbt_msgq;
+	struct sx126x_lbt_result lbt_result;
+	/*
+	 * Set once a send_lbt() op's CAD comes back clear and SetTx has
+	 * been issued, so a caller whose CAD-phase wait times out knows
+	 * the radio is already transmitting rather than aborting it - see
+	 * sx126x_lora_send_lbt().
+	 */
+	atomic_t lbt_committed;
 
 	/* RX duty cycle parameters (in SX126x timeout ticks) */
 	struct {

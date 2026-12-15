@@ -169,6 +169,35 @@ bool sx126x_irq_timestamp_get(const struct device *dev, uint16_t irq_bit, uint64
  */
 uint32_t sx126x_preamble_generation_get(const struct device *dev);
 
+/**
+ * @brief Listen-before-talk send: CAD, then transmit only if clear, with
+ * no sleep/wake round-trip between the two, and a caller-bounded CAD
+ * phase.
+ *
+ * Own-use, not shaped for upstream: @ref lora_send_async's generic
+ * cad.mode == LORA_CAD_MODE_LBT path covers the same fused hand-off, but
+ * through @ref lora_send's own fixed wait, with no way for a caller to
+ * bound the CAD phase on its own. This exists for a caller (e.g. a TDMA
+ * slot scheduler) that needs to fail fast on a busy channel instead of
+ * blocking.
+ *
+ * @param dev         SX126x LoRa device, already configured via
+ *                    @ref lora_config
+ * @param data        Payload to send if the channel is clear
+ * @param len         Payload length
+ * @param cad_timeout Bound on the CAD phase only. Once CAD comes back
+ *                    clear and the radio commits to transmitting, the
+ *                    wait for TX completion is bounded separately (by the
+ *                    radio's own hardware TX timeout) so a short
+ *                    @p cad_timeout here can never abort an in-flight
+ *                    transmission.
+ * @return 1 if the channel was busy and nothing was sent, 0 if the frame
+ *         was sent, or a negative error code (including -ETIMEDOUT if
+ *         CAD itself never completed within @p cad_timeout)
+ */
+int sx126x_lora_send_lbt(const struct device *dev, const uint8_t *data, uint32_t len,
+			 k_timeout_t cad_timeout);
+
 #ifdef __cplusplus
 }
 #endif
