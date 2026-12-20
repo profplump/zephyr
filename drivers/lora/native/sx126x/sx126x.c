@@ -964,7 +964,7 @@ static void sx126x_handle_irq_rx_done(const struct device *dev, uint16_t irq_sta
 		result.status = -EIO;
 #if IS_ENABLED(CONFIG_LORA_SX126X_NATIVE_IRQ_TIMESTAMP)
 		if (data->crc_err_cb != NULL) {
-			data->crc_err_cb(dev, data->crc_err_cb_user_data);
+			data->crc_err_cb(dev, result.rssi, result.snr, data->crc_err_cb_user_data);
 		}
 #endif
 		goto out;

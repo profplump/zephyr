@@ -114,10 +114,20 @@ void sx126x_set_preamble_cb(const struct device *dev, sx126x_preamble_cb cb, voi
  * caller is guaranteed one of the driver's own rx_cb (good CRC) or this
  * callback (bad CRC) eventually, not just a timeout).
  *
+ * rssi/snr are the packet-status pair the driver already reads via
+ * GetPacketStatus for every completed RX, good or bad CRC - computed
+ * right before the CRC_ERR check, previously just discarded on this path
+ * since nothing consumed it. Passing them through costs no extra chip
+ * read; they describe this bad-CRC frame itself, not a live/instantaneous
+ * channel read taken later.
+ *
  * @param dev        SX126x LoRa device
+ * @param rssi       Packet RSSI in dBm, as read for this frame
+ * @param snr        Packet SNR in dB, as read for this frame
  * @param user_data  As passed to @ref sx126x_set_crc_err_cb
  */
-typedef void (*sx126x_crc_err_cb)(const struct device *dev, void *user_data);
+typedef void (*sx126x_crc_err_cb)(const struct device *dev, int16_t rssi, int8_t snr,
+				   void *user_data);
 
 /**
  * @brief Get notified, in real time, when a reception concludes with a
